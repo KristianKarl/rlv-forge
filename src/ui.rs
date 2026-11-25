@@ -775,6 +775,10 @@ impl RlvForge {
     }
 
     fn export(&mut self, ctx: &egui::Context) {
+        if let Some(error) = self.studio.video_sync_error() {
+            self.error = Some(error);
+            return;
+        }
         let Some(track) = &self.track else { return };
         let result = if let Some(mapping) = self.studio.mapping() {
             self.cut_source

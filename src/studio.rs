@@ -47,6 +47,9 @@ pub struct Settings {
     #[serde(skip)]
     source_timing: Option<Arc<Timing>>,
     sync_points: Vec<SyncPoint>,
+    // Preserve the applied mapping while a shorter replacement is being corrected.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    applied_video_duration: Option<f64>,
     #[serde(default)]
     zip_archive: bool,
 }
@@ -114,6 +117,7 @@ impl Default for Studio {
                 source_duration: None,
                 source_timing: None,
                 sync_points: Vec::new(),
+                applied_video_duration: None,
                 zip_archive: false,
             },
             cut_draft: None,
@@ -188,6 +192,10 @@ impl Studio {
             || !studio.settings.marked.end.is_finite()
             || !state.position.is_finite()
             || state.position < 0.0
+            || studio
+                .settings
+                .applied_video_duration
+                .is_some_and(|duration| !duration.is_finite() || duration <= 0.0)
         {
             return Err("Invalid project timeline settings.".into());
         }
@@ -203,7 +211,7 @@ impl Studio {
             (None, None) if state.position == 0.0 => {}
             _ => return Err("Invalid project video reference or metadata.".into()),
         }
-        studio.sync_map = studio.plan_for_points(&studio.settings.sync_points)?;
+        studio.sync_map = studio.plan_for_cuts(&studio.settings.cuts)?;
         if let Some(mapping) = &studio.sync_map {
             mapping.validate_source(source)?;
         } else {
@@ -228,6 +236,7 @@ impl Studio {
         studio.cut_draft = state.cut_draft;
         studio.sync_draft = state.sync_draft;
         studio.status = "Project restored. Playback is paused.".into();
+        studio.error = studio.video_sync_error();
         if studio
             .settings
             .path
@@ -244,7 +253,15 @@ impl Studio {
     }
 
     pub fn export_changed(&self, before: &Settings) -> bool {
-        self.settings.offset != before.offset || self.settings.sync_points != before.sync_points
+        self.settings.offset != before.offset
+            || self.settings.sync_points != before.sync_points
+            || self.settings.applied_video_duration != before.applied_video_duration
+    }
+
+    pub fn video_sync_error(&self) -> Option<String> {
+        self.settings.applied_video_duration.map(|_| {
+            "The replacement video does not fit the applied sync points. Correct and apply the sync draft, or remove all sync points, before exporting.".into()
+        })
     }
 
     pub fn sync_sidebar(&mut self, ui: &mut egui::Ui) -> Option<Edit> {
@@ -289,10 +306,23 @@ impl Studio {
     }
 
     pub fn plan_for_cuts(&self, cuts: &[CutRange]) -> Result<Option<SyncMap>, String> {
-        self.plan(&self.settings.sync_points, cuts)
+        self.plan_with_duration(
+            &self.settings.sync_points,
+            cuts,
+            self.settings.applied_video_duration,
+        )
     }
 
     fn plan(&self, points: &[SyncPoint], cuts: &[CutRange]) -> Result<Option<SyncMap>, String> {
+        self.plan_with_duration(points, cuts, None)
+    }
+
+    fn plan_with_duration(
+        &self,
+        points: &[SyncPoint],
+        cuts: &[CutRange],
+        video_duration: Option<f64>,
+    ) -> Result<Option<SyncMap>, String> {
         if points.is_empty() {
             return Ok(None);
         }
@@ -309,7 +339,7 @@ impl Studio {
             points,
             &Self::time_cuts(cuts)?,
             duration,
-            video.duration,
+            video_duration.unwrap_or(video.duration),
         )?))
     }
 
@@ -317,8 +347,10 @@ impl Studio {
         points.sort_by(|a, b| a.video.total_cmp(&b.video));
         let mapping = self.plan_for_points(&points)?;
         self.settings.sync_points = points;
+        self.settings.applied_video_duration = None;
         self.sync_map = mapping;
         self.sync_draft = None;
+        self.error = None;
         self.cancel_picking();
         self.refresh_track(Some(track));
         self.settings.marked = Clip {
@@ -881,7 +913,10 @@ impl Studio {
                             ));
                         }
                         let previous_video = point.video;
-                        let video_changed = ui.add_enabled(!matches!(point.kind, Kind::VideoStart | Kind::VideoEnd),
+                        let video_changed = ui.add_enabled(
+                            point.kind != Kind::VideoStart
+                                && (point.kind != Kind::VideoEnd
+                                    || self.settings.applied_video_duration.is_some()),
                             DragValue::new(&mut point.video)
                                 .speed(0.01)
                                 .fixed_decimals(3)
@@ -1058,8 +1093,8 @@ impl Studio {
             self.decoded_at = None;
             self.preview_worker = None;
         }
-        self.error = None;
-        match self.plan_for_points(&self.settings.sync_points) {
+        self.error = self.video_sync_error();
+        match self.plan_for_cuts(&self.settings.cuts) {
             Ok(mapping) => self.sync_map = mapping,
             Err(error) => {
                 self.sync_map = None;
@@ -1139,6 +1174,7 @@ impl Studio {
             .ok()
             .map(|timing| Arc::new(timing.clone()));
         self.settings.sync_points.clear();
+        self.settings.applied_video_duration = None;
         self.sync_map = None;
         self.sync_draft = None;
         self.cancel_picking();
@@ -1595,6 +1631,16 @@ impl Studio {
             self.exporting = false;
             match result {
                 Ok(Job::Loaded(path, info)) => {
+                    let relinking = self
+                        .settings
+                        .path
+                        .as_ref()
+                        .is_some_and(|path| !path.is_file())
+                        && self.settings.info.as_ref().is_some_and(|previous| {
+                            previous.duration == info.duration
+                                && previous.fps == info.fps
+                                && previous.frames == info.frames
+                        });
                     let mapping = if self.settings.sync_points.is_empty() {
                         Ok(None)
                     } else {
@@ -1611,25 +1657,50 @@ impl Studio {
                                 .map(Some)
                             })
                     };
-                    let mapping = match mapping {
-                        Ok(mapping) => mapping,
+                    let (mapping, warning) = match mapping {
+                        Ok(mapping) => {
+                            self.settings.applied_video_duration = None;
+                            (mapping, None)
+                        }
+                        Err(error) if self.sync_map.is_some() => {
+                            if self.settings.applied_video_duration.is_none() {
+                                self.settings.applied_video_duration =
+                                    self.settings.info.as_ref().map(|info| info.duration);
+                            }
+                            if self.sync_draft.is_none() {
+                                self.sync_draft = Some(self.settings.sync_points.clone());
+                            }
+                            let warning = format!(
+                                "Opened {} ({:.3} s). {error} Existing alignment is retained, but must be corrected in the sync draft before export.",
+                                path.display(),
+                                info.duration,
+                            );
+                            (self.sync_map.clone(), Some(warning))
+                        }
                         Err(error) => {
                             self.status = "Video replacement rejected; remove or revise sync points first. The current video and GPX are unchanged.".into();
                             self.error = Some(error);
                             return;
                         }
                     };
+                    let video_end = (info.duration - 1.0 / info.fps).max(0.0);
                     self.settings.path = Some(path);
                     self.settings.info = Some(info);
-                    self.settings.offset = 0.0;
+                    if !relinking && warning.is_none() {
+                        self.settings.offset = 0.0;
+                    }
                     self.sync_map = mapping;
-                    self.sync_draft = None;
                     self.cancel_picking();
-                    self.position = 0.0;
+                    self.position = if relinking || warning.is_some() {
+                        self.position.min(video_end)
+                    } else {
+                        0.0
+                    };
                     self.texture = None;
                     self.decoded_at = None;
                     self.preview_worker = None;
                     self.dirty = true;
+                    self.error = warning;
                     self.status = "Prepared video ready. Applied sync points are retained; verify them against the new video. Video always stays unchanged.".into();
                 }
                 Ok(Job::Exported(result)) => {
@@ -1767,6 +1838,10 @@ impl Studio {
     }
 
     fn export(&mut self, ctx: &egui::Context, track: &Track, name: &str, description: &str) {
+        if let Some(error) = self.video_sync_error() {
+            self.error = Some(error);
+            return;
+        }
         if let Some(error) = self.sync_map.as_ref().and_then(SyncMap::coverage_error) {
             self.error = Some(error);
             return;
@@ -1843,6 +1918,9 @@ impl Studio {
         }
         ui.add_enabled_ui(!self.busy(), |ui| {
             self.show_sync_coverage(ui, tracks.source.map(Arc::as_ref));
+            if let Some(error) = self.video_sync_error() {
+                ui.colored_label(Color32::RED, error);
+            }
             ui.horizontal_wrapped(|ui| {
                 ui.label("Country (optional):");
                 ui.text_edit_singleline(&mut self.settings.country);
@@ -1852,8 +1930,10 @@ impl Studio {
                 ui.text_edit_singleline(&mut self.settings.folder);
             });
             ui.checkbox(&mut self.settings.zip_archive, "Also create a ZIP archive");
-            let ready =
-                tracks.current.is_some() && self.settings.info.is_some() && self.timing.is_ok();
+            let ready = tracks.current.is_some()
+                && self.settings.info.is_some()
+                && self.timing.is_ok()
+                && self.video_sync_error().is_none();
             if ui
                 .add_enabled(ready, egui::Button::new("Export Incyclist bundle..."))
                 .clicked()
@@ -4087,7 +4167,7 @@ mod tests {
     }
 
     #[test]
-    fn replacing_video_preserves_applied_sync_or_rejects_invalid_duration_atomically() {
+    fn replacing_video_preserves_applied_sync_and_stages_incompatible_points() {
         let source = timeline_track();
         let mut studio = prepared_studio(&source, 40.0);
         let points = vec![SyncPoint {
@@ -4096,7 +4176,6 @@ mod tests {
             kind: Kind::Normal,
         }];
         studio.commit_sync(&source, points.clone()).unwrap();
-        let before = studio.settings();
         let info = studio.settings.info.clone().unwrap();
         let ctx = egui::Context::default();
         for (duration, accepted) in [(20.0, false), (50.0, true)] {
@@ -4112,17 +4191,176 @@ mod tests {
                 .unwrap();
             studio.worker = Some(receiver);
             studio.poll(&ctx);
-            assert_eq!(
-                studio.settings.info.as_ref().unwrap().duration,
-                if accepted { 50.0 } else { 40.0 }
-            );
+            assert_eq!(studio.settings.info.as_ref().unwrap().duration, duration);
+            assert_eq!(studio.video_path(), Some(PathBuf::from("replacement.mov")));
             assert_eq!(studio.sync_points(), points);
             assert_eq!(studio.mapping().unwrap().original_at(30.0).unwrap(), 30.0);
             if !accepted {
-                assert!(studio.settings() == before);
+                assert_eq!(studio.sync_draft.as_ref(), Some(&points));
+                assert_eq!(studio.settings.applied_video_duration, Some(40.0));
                 assert!(studio.error.is_some());
+                assert!(studio.video_sync_error().is_some());
+                studio.export(&ctx, &source, "", "");
+                assert!(!studio.busy());
+            } else {
+                assert!(studio.video_sync_error().is_none());
+                assert!(studio.error.is_none());
             }
         }
+    }
+
+    #[test]
+    fn relinking_renamed_video_preserves_alignment_position_and_drafts() {
+        let source = timeline_track();
+        let directory = tempfile::tempdir().unwrap();
+        let mut studio = prepared_studio(&source, 40.0);
+        studio.settings.path = Some(directory.path().join("old-name.mp4"));
+        studio.settings.offset = 5.0;
+        studio.position = 20.0;
+        studio.sync_draft = Some(vec![SyncPoint {
+            video: 10.0,
+            gpx: 15.0,
+            kind: Kind::Normal,
+        }]);
+        studio.cut_draft = Some(vec![CutRange::Time(Clip {
+            start: 30.0,
+            end: 35.0,
+        })]);
+        let before = studio.project_state().unwrap();
+        let path = directory.path().join("renamed.mp4");
+        std::fs::write(&path, b"video").unwrap();
+        let (sender, receiver) = mpsc::channel();
+        sender
+            .send(Ok(Job::Loaded(
+                path.clone(),
+                studio.settings.info.clone().unwrap(),
+            )))
+            .unwrap();
+        studio.worker = Some(receiver);
+        let (preview_sender, preview_receiver) = mpsc::channel();
+        preview_sender
+            .send((20.0, Err("old-name.mp4 was not found".into())))
+            .unwrap();
+        studio.preview_worker = Some(preview_receiver);
+        studio.poll(&egui::Context::default());
+        assert_eq!(studio.video_path(), Some(path.clone()));
+        assert_eq!(studio.settings.offset, before.settings.offset);
+        assert_eq!(studio.position, before.position);
+        assert_eq!(studio.sync_draft, before.sync_draft);
+        assert_eq!(studio.cut_draft, before.cut_draft);
+        assert!(studio.error.is_none());
+        assert!(studio.dirty);
+        let restored =
+            Studio::from_project(studio.project_state().unwrap(), &source, &source).unwrap();
+        assert_eq!(restored.video_path(), Some(path));
+        assert_eq!(restored.position, 20.0);
+        assert_eq!(restored.settings.offset, 5.0);
+    }
+
+    #[test]
+    fn shorter_video_keeps_boundary_cuts_and_smoothing_across_project_save() {
+        let source = timeline_track();
+        let mut studio = prepared_studio(&source, 40.0);
+        let points = vec![
+            SyncPoint {
+                video: 0.0,
+                gpx: 5.0,
+                kind: Kind::VideoStart,
+            },
+            SyncPoint {
+                video: 39.96,
+                gpx: 45.0,
+                kind: Kind::VideoEnd,
+            },
+        ];
+        let mapping = studio.plan_for_points(&points).unwrap().unwrap();
+        let mut track = timeline::cut_ranges(&source, mapping.cuts()).unwrap();
+        track.points[1].elevation += 1.0;
+        studio.commit_sync(&track, points.clone()).unwrap();
+        studio.position = 39.96;
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("shorter.mp4");
+        std::fs::write(&path, b"video").unwrap();
+        let (sender, receiver) = mpsc::channel();
+        sender
+            .send(Ok(Job::Loaded(
+                path.clone(),
+                VideoInfo {
+                    duration: 30.0,
+                    ..studio.settings.info.clone().unwrap()
+                },
+            )))
+            .unwrap();
+        studio.worker = Some(receiver);
+        studio.poll(&egui::Context::default());
+        assert!(studio.position < 30.0);
+        assert_eq!(studio.mapping().unwrap().cuts(), mapping.cuts());
+        assert_eq!(studio.sync_draft.as_ref(), Some(&points));
+        assert!(studio.video_sync_error().is_some());
+        let project = crate::project::Project::new(
+            &track,
+            &source,
+            studio.project_state().unwrap(),
+            crate::map::TrackMap::offline().project_view(),
+        );
+        let project_path = directory.path().join("ride.gpxproj");
+        project.save(&project_path, Some(&path)).unwrap();
+        let restored = crate::project::Project::load(&project_path).unwrap();
+        assert_eq!(*restored.track, track);
+        assert_eq!(restored.studio.video_path(), Some(path));
+        assert_eq!(restored.studio.sync_draft, Some(points));
+        assert!(restored.studio.video_sync_error().is_some());
+        let mut studio = restored.studio;
+        let ctx = egui::Context::default();
+        let draw = |studio: &mut Studio, events| {
+            let mut request = None;
+            let output = crate::test_ui(
+                &ctx,
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        request = studio.show_sync_points(ui);
+                    });
+                },
+            );
+            (output, request)
+        };
+        for (label, value) in [("39.960", "29.96"), ("45.000", "35")] {
+            let (output, _) = draw(&mut studio, vec![]);
+            let position = button(&output, label);
+            draw(&mut studio, click(position, true));
+            draw(&mut studio, click(position, false));
+            draw(&mut studio, vec![egui::Event::Text(value.into())]);
+            draw(
+                &mut studio,
+                vec![egui::Event::Key {
+                    key: egui::Key::Enter,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            );
+        }
+        let (output, _) = draw(&mut studio, vec![]);
+        let position = button(&output, "Apply sync points");
+        draw(&mut studio, click(position, true));
+        let (_, request) = draw(&mut studio, click(position, false));
+        let corrected = request.unwrap();
+        assert_eq!(corrected[1].video, 29.96);
+        assert_eq!(corrected[1].gpx, 35.0);
+        let mapping = studio.plan_for_points(&corrected).unwrap().unwrap();
+        let corrected_track = timeline::cut_ranges(&source, mapping.cuts()).unwrap();
+        studio.commit_sync(&corrected_track, corrected).unwrap();
+        assert!(studio.video_sync_error().is_none());
+        assert!(studio.error.is_none());
+        assert!(studio.sync_draft.is_none());
+        assert_eq!(studio.mapping().unwrap().original_at(29.96).unwrap(), 35.0);
+        let state = studio.project_state().unwrap();
+        assert!(Studio::from_project(state, &source, &corrected_track).is_ok());
     }
 
     fn timeline_track() -> Track {

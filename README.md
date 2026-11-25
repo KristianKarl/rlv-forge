@@ -183,8 +183,12 @@ stored in the project.
 The GPX (including converted FIT imports) is embedded, so its original file
 is not needed to resume. Video is referenced by its path, never embedded or changed; keep the prepared video
 available. If it has moved, reopen it with **Edit > Open prepared video...** on
-**Syncing**; the app preserves sync points when the replacement's duration supports
-them. Project saves replace the destination atomically and cannot overwrite
+**Syncing**. When the old path is missing and the reopened video has the same
+duration, frame rate and frame count, relinking preserves alignment, playhead
+and unapplied drafts. Save the project again to retain the new path.
+Projects also preserve the retained alignment and sync draft when a replacement
+video requires sync corrections before export (see below).
+Project saves replace the destination atomically and cannot overwrite
 the referenced GPX/FIT or video. Invalid project files leave the current work intact.
 Before opening another file or closing with unsaved work, choose **Save project
 and continue**, **Discard changes**, or **Cancel**. Exporting GPX or an Incyclist
@@ -293,7 +297,9 @@ file, or closing the app.
    The map's current GPX marker previews valid table edits at the unchanged
    video time, so adjusting a cut's duration also updates your position farther
    along the route. Sliders and exports keep using the applied timing until you
-   apply; cancelling restores the applied map position.
+   apply; cancelling restores the applied map position. Export is blocked if
+   the applied timing is incompatible with a replacement video, even if you
+   cancel the correction draft.
    Newly picked points apply automatically. For manual
    table edits, choose **Apply sync points** to commit the changes
    or **Cancel sync changes** to discard the draft. One landmark sets an offset;
@@ -453,10 +459,22 @@ source frame rate and measured frame count.
 Save an editable `.gpxproj` project to preserve edits and alignment between
 sessions; GPX/bundle export is separate. Closing or replacing a GPX warns about
 unsaved work. Video replacement is undoable and retains applied sync points;
-verify them against the new video. Replacements whose duration invalidates a
-sync point are rejected without changing the current ride. This app does not
-trim, re-encode or otherwise edit videos, and does not find matching landmarks
-automatically. Check landmarks near both ends before riding.
+verify them against the new video. If a replacement's duration invalidates the
+applied sync points, the new video opens while the existing alignment, cuts and
+smoothed elevations are retained. The app preserves any existing sync draft,
+or copies the applied points into a new draft, and shows a warning. Playback
+position is clamped to the replacement's last frame.
+Correct the draft for the new video, including the **Video end** row's video
+time if needed, then choose **Apply sync points**. Alternatively, choose
+**Remove all sync points** followed by **Apply sync points** to return to manual
+alignment. Automatic GPX and Incyclist bundle exports are blocked until this is
+resolved; cancelling the draft does not clear the block. You can save and reopen
+the project without losing the retained alignment or corrections in progress.
+If no applied mapping can be retained, an incompatible replacement is rejected
+without changing the current ride.
+
+This app does not trim, re-encode or otherwise edit videos, and does not find
+matching landmarks automatically. Check landmarks near both ends before riding.
 
 ### Undo and redo
 
