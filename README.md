@@ -28,6 +28,8 @@ nix run . -- --gpxproj /path/to/ride.gpxproj
 # Or build once and run the packaged executable:
 nix build
 ./result/bin/rlv-forge
+# Add it to search path
+nix profile add .
 ```
 
 The package wraps the executable with its runtime libraries and puts
